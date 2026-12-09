@@ -1,6 +1,33 @@
-# Serein public edition
-Use local empty databases or synthetic fixtures. Never discover or connect to a private deployment.
-Preserve current mixed recall, evidence, lifecycle, cooldown and writer preview/save contracts.
-Public release files are explicitly enumerated by the release manifest. Do not package runtime data or Git history.
-Run the focused behavior tests after changing their implementations. Keep optional features opt-in.
-Tagging extracts grounded entities alongside the primary domain for Event and Scene. Preserve authored domains/body/cues; validate exact source quotes, label body-only provenance, and invalidate derived entities on content or source changes. Alias suggestions never merge identities. Association, when implemented, may add at most one related memory as a candidate, never directly inject it.
+# Serein fork · 小家开工约定
+
+小家是疏月和澄夕的私人聊天前端。Serein 是总后端，负责记忆、模型网关和上下文组装。小家聊天前端只连接 Serein。
+
+## 已决定
+
+- 首版只有疏月一个账号，所有窗口共用一份 Serein 记忆。
+- 从空窗口开始，不导入旧小家聊天记录，不接入 Serein 现有会话。
+- Prompt 由服务端统一配置，首版无窗口覆盖。服务端配置默认模型和可选模型列表，前端从列表选择。
+- 窗口软删除，保留 30 天，期间可以恢复。删除窗口不清除 Serein 原话和记忆。
+- 记忆召回失败时返回明确错误，不静默降级。用户可勾选「本次不带记忆发送」后重试。
+- 停止只作用于当前请求。中途停止的回复保留已生成内容，标记为 `interrupted` 并进入后续上下文。
+- 前端走同源 HTTPS 反向代理，Gateway Key 和模型密钥只留在服务端。
+- Serein 小家模块放在 `src/serein/small_home/`，小家数据用独立 SQLite 文件。
+
+## 硬性约束
+
+- 不连接或修改云服务器上正在运行的 Serein，不接触真实数据库。开发和测试使用本地空库或合成数据。
+- 不提交密钥、令牌、`.env`、`secrets/` 或私有数据。
+- Serein 只推送到 `Ernonllor/Serein` 的 `small-home` 分支，不动 upstream 和 main。
+- 核心文件只改必要部分，写清理由。
+
+## 开工与收尾
+
+- 先读本文件、[路线图](docs/ROADMAP.md)和 [开工日志](docs/devlog.md)最新一条。接口和验收边界见 [聊天接入方案](docs/small-home-chat.md)。
+- 每次任务结束，向开工日志追加一条并更新路线图对应状态。
+- 遇到尚未决定的产品问题，暂停相关工作并列出问题，用中文汇报。
+
+## Serein 维护约定
+
+- 保留混合召回、证据、生命周期、冷却及写作预览与保存的既有契约；可选功能保持显式启用。实现变动后跑对应行为测试。
+- 发布文件由 `release-files.json` 显式列出，运行数据和 Git 历史不得打包。
+- Event 和 Scene 标签抽取保留作者填写的领域、正文和提示。核验来源引文，标识只来自正文的证据，正文或来源变更后使派生实体失效。别名建议不得合并身份。关联功能如实现，至多增加一条候选相关记忆，不直接注入。

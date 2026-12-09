@@ -2,7 +2,11 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 import tomllib
+
+if TYPE_CHECKING:
+    from .small_home.config import ChatConfig
 
 
 @dataclass(frozen=True)
@@ -17,13 +21,14 @@ class Settings:
     reranker: dict = field(default_factory=dict, repr=False)
     background: dict = field(default_factory=dict, repr=False)
     mcp_tools: list[str] | None = None
+    small_home: 'ChatConfig | None' = field(default=None, repr=False)
 
 
 def load_settings(path):
     path = Path(path).resolve()
     with path.open("rb") as file:
         raw = tomllib.load(file)
-    unknown = raw.keys() - {"storage", "extensions", "runtime", "source", "embedding", "recall", "reranker", "background", "mcp"}
+    unknown = raw.keys() - {"storage", "extensions", "runtime", "source", "embedding", "recall", "reranker", "background", "mcp", "small_home"}
     if unknown:
         raise ValueError(f"Unknown configuration sections: {', '.join(sorted(unknown))}")
     storage = raw.get("storage", {})
@@ -71,5 +76,9 @@ def load_settings(path):
     if mcp.keys()-{'tools'} or ('tools' in mcp and
         (not isinstance(mcp['tools'],list) or any(not isinstance(t,str) for t in mcp['tools']))):
         raise ValueError('mcp.tools must be an explicit list of tool names')
+    small_home = None
+    if 'small_home' in raw:
+        from .small_home.config import load_chat_config
+        small_home = load_chat_config(raw['small_home'], location)
     return Settings(location(storage["database"]), location(storage["index"]) if storage.get("index") else None,
-                    extensions, runtime.get("writable", False), source, embedding, recall, reranker, background, mcp.get('tools'))
+                    extensions, runtime.get("writable", False), source, embedding, recall, reranker, background, mcp.get('tools'), small_home)

@@ -34,15 +34,19 @@
 | 改名 | `PATCH /windows/{id}`，请求 `{title}`，返回更新后的窗口。 | **新增** 同上。 |
 | 删除 | `DELETE /windows/{id}`，从小家列表软删除，重复删除可返回 `204`。进行中返回 `409`，先停止该轮。 | **新增** 同上。小家首版的删除与记忆原话清除是两个操作。 |
 | 历史分页 | `GET /windows/{id}/turns?before=&limit=`，返回 `items`、`nextBefore`。每轮含 ID、时间、用户文本、可选 `userParts`、助手文本及状态。最近一页先加载，翻页补到顶部。 | **新增** 同上。以小家轮次为展示来源，原话归档仍供 Serein 使用。 |
-| 发送消息 | `POST /windows/{id}/turns`，接受 `{clientRequestId,text,userParts?,model?}`。服务端由本窗口历史和小家 Prompt 组装消息，指定稳定窗口 ID。返回与现有小家解析器兼容的 Chat Completions SSE，响应头提供轮次 ID。 | **新增** `small_home/routes.py`、`turns.py`、`store.py` 的小家入口和状态管理。**复用** `api/chat.py` 的聊天管线、召回、归档和 SSE。 |
-| 停止当前生成 | 原请求用 `AbortController` 断开 SSE，随后用历史接口重新读取最终状态。已提交完成的回复保持完成。 | **复用** 浏览器取消及 Serein 流关闭后的清理。**新增** `small_home/turns.py` 持久化中断状态。首版没有独立取消路由。若要求跨设备取消，再新增按轮次取消的接口及服务端任务管理。 |
+| 发送消息 | `POST /windows/{id}/turns`，接受 `{clientRequestId,text,userParts?,model?,memory?}`。服务端由本窗口历史和小家 Prompt 组装消息，指定稳定窗口 ID。返回与现有小家解析器兼容的 Chat Completions SSE，响应头提供轮次 ID。 | **新增** `small_home/routes.py`、`stream.py`、`store.py` 的小家入口和状态管理。**复用** `api/chat.py` 的聊天管线、召回、归档和 SSE。 |
+| 停止当前生成 | `POST /windows/{id}/turns/{turnId}/stop`，只有启动该生成的登录会话可用。返回 `202 stopping`。关掉原 SSE 连接也会中止，历史接口可读取最终状态。 | **复用** Serein 流关闭后的清理。**新增** `small_home/stream.py` 的当前请求取消和状态保存。 |
 
-错误用 HTTP 状态和稳定错误码区分。至少包括未登录、窗口不存在、并发发送冲突、记忆未就绪和上游失败。已经返回 SSE 后遇到错误，用流内错误事件表示，成功结束才发 `[DONE]`。
+补充接口。`POST /login` 接受 `{username,password}`，成功后用 `Set-Cookie` 设置独立会话。`GET /session` 返回登录状态，过期或无会话返回 401。`POST /windows/{id}/restore` 恢复删除未满 30 天的窗口，已过期返回 410（清理后 404）。`GET /windows?deleted=true` 查看可恢复窗口。列表或创建窗口时清理到期的小家记录。
+
+时间戳为 UTC Unix 毫秒，历史按从旧到新返回当前页。`GET /windows/{id}/turns` 的 `nextBefore` 为不包含边界的下一页游标。发送响应含 `X-Turn-ID`。同一窗口重复提交相同 `clientRequestId` 和请求内容返回 JSON `{duplicate:true,turn}`。同 ID 内容不同返回 409。确认无记忆发送时用新的客户端请求 ID，并显式设置 `memory:false`。
+
+错误用 HTTP 状态和 `detail.code` 区分，包括未登录、窗口不存在和并发发送冲突。开始 SSE 后用 `data: {"error":{"code":"…"}}` 表示失败。记忆未准备返回 `memory_not_ready`，检索或重排失败返回 `memory_recall_failed`。成功结束才发 `[DONE]`。历史状态为 `pending`、`streaming`、`done`、`interrupted`、`failed`。
 
 ## 实现边界
 
 - **模块**放在 `src/serein/small_home/`，包含路由、窗口与轮次服务、独立存储。使用单独的 `small-home-chat.sqlite` 保存窗口和 UI 轮次。应用启动时只注册路由，不把小家迁移加进记忆库迁移。备份小家文件时另做一致快照。
-- **聊天管线**优先复用现有入口。在独立模块先落发送意图，生成上下文后把请求送入既有聊天管线。优先验证通过内部调用现有路由、观察 SSE 正常终止即可收口。若需要把归档结果或完成状态可靠传给小家，再在 `api/chat.py` 抽一个窄的内部调用点，保持现有公网协议。浏览器只提交本轮内容，不回传整段历史、服务端提示词或已注入的记忆。设置 `serein.memory=true` 时，记忆准备失败给出可理解提示，是否允许降级为无记忆由产品决定。
+- **聊天管线**在独立模块先记录发送意图，读取本窗口最近 10 轮有效文本，然后调用 `api/chat.py` 提供的同一内部调用点。`interrupted` 的部分回复保留在小家 SQLite 并参加后续上下文。Serein 正常完成的原话归档和记忆交付规则继续沿用。浏览器只提交本轮内容。小家接口默认启用记忆，失败后由用户决定是否明确发起无记忆请求。
 - **可靠性**以窗口和 `clientRequestId` 唯一约束做幂等。同一窗口首版只允许一轮生成。轮次先写为生成中，收完正常响应再提交结果。断流或停止保存状态和已有文本，重启后未结算轮次标为中断。小家库与 Serein 原话库是两个提交边界，用稳定用户消息 ID 和完成回执做核对，失败重试前先确认是否已经完成。避免客户端因断流直接重发。测试要覆盖服务端已完成而浏览器没收到终止事件的情况。
 - **前端**保留现有气泡、输入法、合并发送和局部增量渲染。新增窗口列表与历史分页，草稿和 outbox 按窗口分开，切换窗口时在途流归属原窗口。保留本地历史，直到明确旧数据处理方式。前端改动预计集中在小家的 `index.html`、`chat/chat.mjs`、`chat/store.mjs`、`chat/transport.mjs` 及 provider 层，模型配置从读取 Serein 允许的选项开始。
 
@@ -50,7 +54,24 @@
 
 选 **同域 HTTPS 反向代理**。可将小家页面部署到同一域名的 `/home/`，将固定的 `/api/small-home/chat/` 交给 Serein Node 网关，避免 CORS 和跨站登录状态，SSE 原样转发。代理应关闭 SSE 缓冲、允许足够的流式超时并将浏览器断开传给上游。
 
-私人试用阶段建议把小家页面和小家 API 放在同一个 Basic 鉴权范围，由 `webAuth.mjs` 验证浏览器的登录凭据。新增的固定入口在 Node 网关验证后使用服务端 Gateway Key 调 FastAPI，覆盖来路 Authorization，写操作校验同源 Origin 和预期内容类型。网关只转发小家允许的路由。复用 `sereinBackend.mjs` 的服务端凭据读取，SSE 使用流式转发而非 JSON helper。浏览器只需要小家登录凭据，Gateway Key、模型厂商密钥和上游配置均留在服务端。若需要两人独立身份或长期登录，确认后改用受限的 HttpOnly 会话和按人授权，避免把 Serein 的管理登录直接扩为多人账号系统。
+小家使用独立登录。Node 网关按小家前缀转发到 FastAPI，并去掉浏览器传入的 Authorization。FastAPI 验证小家会话 Cookie，写操作校验 Origin。Cookie 设置 HttpOnly、SameSite=Strict，HTTPS 时设置 Secure，12 小时到期，浏览器只拿到随机小家会话。Gateway Key、模型厂商密钥和上游配置均留在服务端。
+
+### 部署配置
+
+在现有实例配置中新增 `[small_home]` 可启用，仅用于可写服务。本地测试可设回环 HTTP，线上使用浏览器访问小家的 HTTPS Origin，值末尾无需斜杠。文件路径相对于配置文件解析，需要单独的可写 SQLite 路径和持久卷。每个小家数据库由一个 Serein 服务进程负责，停止请求只发给对应进程。反向代理需转发 Cookie、Origin 与 SSE，关掉缓冲。直接运行 FastAPI 或使用自带 Node 网关都采用同一路径。
+
+```toml
+[small_home]
+database = "./runtime/small-home-chat.sqlite"
+origin = "https://home.example.invalid"
+username = "home-owner"
+password_env = "SEREIN_SMALL_HOME_PASSWORD"
+default_model = "provider/default"
+models = ["provider/default", "provider/alternative"]
+prompt = "在此填写统一的提示词"
+```
+
+给 Python 服务进程注入 `SEREIN_SMALL_HOME_PASSWORD`，使用 12–1024 字符的独立高强度密码。容器部署需在服务环境中显式传入。模型填 Serein `/v1/models` 返回的 ID。启用前准备好 Serein 的向量、重排模型与索引。小家窗口和会话数据随独立文件备份。
 
 ## 分阶段验收
 
@@ -58,10 +79,10 @@
 2. **窗口与历史。** 先接空窗口、新建、改名、软删除和分页，再接 UI。用同时间戳、快速切换及多页历史测试无重复无遗漏，刷新后窗口和历史一致。用越权 ID 检查每个入口都拒绝跨所属范围访问。用独立临时库确认主题、相册及原有记忆库数据均未被迁移操作改写。
 3. **流式聊天与记忆。** 用本地虚构记忆和测试向量／重排、模拟上游验证本轮被选中的记忆确实进入请求。验证历史隔离、窗口草稿、切页、错误、中断、重试幂等，以及完成后原话可读、成功交付被记录。模拟完成后断网和重启，核对 UI 与归档。最终在本地部署做 Chrome 与 iPhone WebKit 交互验证，真机与模拟分开记录。
 
-## 待决定的问题
+## 已决定
 
-1. 首版用一个私人账号共享所有窗口，还是两人各自登录并有私有与共享窗口？记忆检索范围是否也随身份隔离？
-2. 旧小家 IndexedDB 历史保留为只读、按窗口手动导入，还是从空白窗口开始？是否有需要挂入小家的既有 Serein 会话？
-3. Prompt 由服务端统一管理还是允许按窗口覆盖？默认模型和可选模型由谁设置？
-4. 软删除后的保留期是多少？是否还需要删除 Serein 原话及其生成的记忆，若需要，应单独设计权限和影响预览。
-5. 记忆准备失败时阻止发送还是允许显式无记忆发送？首版停止是否只作用于当前设备，还是需要跨设备停止？中断回复是否进入后续模型历史？
+1. 首版只有疏月一个账号。所有窗口共用同一份 Serein 记忆。
+2. 从空窗口开始。旧小家聊天记录和已有 Serein 会话均留在原处。
+3. Prompt 统一在服务端配置，窗口没有覆盖设置。服务端配置默认模型及一个或多个可选模型，前端从列表选择。
+4. 删除窗口只从小家隐藏。30 天内可以恢复，期满可清理小家窗口与轮次记录。Serein 原话和记忆继续保留。
+5. 召回失败返回明确的错误码。用户确认「本次不带记忆发送」后可重试。停止只作用于当前请求。中途停止的回复以 `interrupted` 保留已生成内容，并进入下一轮上下文。

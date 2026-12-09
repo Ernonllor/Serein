@@ -24,6 +24,15 @@ test('gateway separates web auth from API auth, saves settings and streams respo
   const core=http.createServer((req,res)=>{
     if(['/live','/health'].includes(req.url)){requests.push({path:req.url});res.setHeader('Content-Type','application/json');res.end('{"status":"ok"}');return;}
     requests.push({path:req.url,auth:req.headers.authorization,method:req.method,forwardedHost:req.headers['x-forwarded-host'],forwardedProto:req.headers['x-forwarded-proto'],protocol:req.headers['mcp-protocol-version']});
+    if(req.url==='/api/small-home/chat/session'){
+      res.writeHead(req.headers.cookie==='serein_small_home=synthetic-session' ? 200 : 401);
+      res.end('{}');return;
+    }
+    if(req.url==='/api/small-home/chat/windows/example/turns'){
+      res.writeHead(200,{'Content-Type':'text/event-stream'});
+      res.write('data: {"choices":[{"delta":{"content":"part"}}]}\n\n');
+      setTimeout(()=>res.end('data: [DONE]\n\n'),400);return;
+    }
     if(req.url.startsWith('/.well-known/oauth-') || ['/authorize','/token','/register'].includes(req.url)){
       res.writeHead(req.url==='/register'?201:200,{'Content-Type':'application/json'});res.end('{"oauth":true}');return;
     }
@@ -102,6 +111,18 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     }
     assert.ok(started,output);
     assert.equal((await fetch(base)).status,401);
+    const homePath='/api/small-home/chat/session';
+    assert.equal((await fetch(base+homePath)).status,401);
+    const homeHeaders={Cookie:'serein_small_home=synthetic-session',Authorization:'Bearer browser-value'};
+    assert.equal((await fetch(base+homePath,{headers:homeHeaders})).status,200);
+    assert.ok(requests.filter(r=>r.path===homePath).every(r=>r.auth===undefined));
+    const homeStream=await fetch(base+'/api/small-home/chat/windows/example/turns',{method:'POST',headers:homeHeaders,body:'{}'});
+    const homeReader=homeStream.body.getReader();
+    assert.match(homeStream.headers.get('content-type'),/text\/event-stream/);
+    const homeFirst=new TextDecoder().decode((await homeReader.read()).value);
+    assert.match(homeFirst,/"content":"part"/);
+    assert.doesNotMatch(homeFirst,/\[DONE\]/);
+    assert.match(new TextDecoder().decode((await homeReader.read()).value),/\[DONE\]/);
     assert.equal((await fetch(base+'/ready')).status,200);
     assert.equal((await fetch(base+'/live')).status,200);
     assert.deepEqual(requests.filter(r=>['/health','/live'].includes(r.path)).map(r=>r.path),['/health','/live']);

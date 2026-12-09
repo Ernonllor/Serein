@@ -51,12 +51,13 @@ const server = http.createServer((req, res) => {
     res.end('{"detail":"OAuth requires a configured HTTPS public origin"}');return;
   }
   const chat = bearerPaths.has(path) || mcp;
+  const smallHome = path === '/api/small-home/chat' || path.startsWith('/api/small-home/chat/');
   if (mcp && req.headers.origin) {
     let originOK = false;
     try { originOK = new URL(req.headers.origin).host === req.headers.host; } catch {}
     if (!originOK) { res.writeHead(403); res.end('Invalid origin'); return; }
   }
-  if (!chat && !oauth && !requireWebAuth(req, res, filename)) return;
+  if (!chat && !oauth && !smallHome && !requireWebAuth(req, res, filename)) return;
   if (path === '/__serein/gateway-key/copy' || path === '/__serein/gateway-key/rotate') {
     const respond = (status, data) => {
       res.writeHead(status, {'Content-Type':'application/json; charset=utf-8', 'Cache-Control':'no-store',
@@ -85,7 +86,7 @@ const server = http.createServer((req, res) => {
       return respond(503, {detail:'无法写入 Gateway Key 文件，请检查部署目录权限。'});
     }
   }
-  if (!chat && !oauth && !['GET','HEAD','OPTIONS'].includes(req.method)) {
+  if (!chat && !oauth && !smallHome && !['GET','HEAD','OPTIONS'].includes(req.method)) {
     let originOK = true;
     try { if (req.headers.origin) originOK = new URL(req.headers.origin).host === req.headers.host; }
     catch { originOK = false; }
@@ -96,7 +97,7 @@ const server = http.createServer((req, res) => {
   if (chat && !mcp && !req.headers.authorization?.startsWith('Bearer ')) {
     res.writeHead(401); res.end('Bearer token required'); return;
   }
-  const backend = chat || oauth;
+  const backend = chat || oauth || smallHome;
   const target = backend ? core : new URL(`http://127.0.0.1:${process.env.SEREIN_PREVIEW_PORT || 4173}`);
   const headers = { ...req.headers, host: backend ? target.host : req.headers.host };
   if (mcp || oauth) {
@@ -104,7 +105,7 @@ const server = http.createServer((req, res) => {
     headers['x-forwarded-proto'] = publicOrigin?.protocol.slice(0,-1) || 'http';
   }
   for (const key of hopHeaders) delete headers[key];
-  if (!backend) delete headers.authorization;
+  if (!backend || smallHome) delete headers.authorization;
   const proxy = (target.protocol === 'https:' ? https : http).request(target, {
     method: req.method, path: req.url, headers,
   }, upstream => {

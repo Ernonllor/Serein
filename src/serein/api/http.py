@@ -46,6 +46,8 @@ def create_app(settings, *, token: str, live: bool=False, token_file: Path | Non
         raise ValueError('The live HTTP service requires runtime.writable=true')
     if not token:
         raise ValueError('Set the HTTP bearer credential before starting the service')
+    if live and settings.small_home is not None and settings.small_home.password() == token:
+        raise ValueError('Small Home requires a password distinct from the Gateway Key')
     application = Application(settings)
     services = application.services
     from .mcp import create_server
@@ -194,7 +196,7 @@ def create_app(settings, *, token: str, live: bool=False, token_file: Path | Non
         from .settings import routes as settings_routes
         app.include_router(settings_routes(settings, auth))
         from .chat import routes as model_routes
-        app.include_router(model_routes(settings, services, auth))
+        app.include_router(model_routes(settings, services, auth, mount_small_home=app.include_router))
         from .host import routes as host_routes
         app.include_router(host_routes(settings, auth))
         from .event_mailbox import routes as mailbox_routes

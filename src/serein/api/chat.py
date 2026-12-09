@@ -134,7 +134,7 @@ def current_time_context(timezone):
             'System-provided context; not user speech.')
 
 
-def routes(settings, services, auth):
+def routes(settings, services, auth, *, mount_small_home=None):
     router = APIRouter(dependencies=auth)
     context = ClientContext()
 
@@ -151,11 +151,14 @@ def routes(settings, services, auth):
     @router.post('/v1/responses')
     async def chat(body: dict, request: Request, background_tasks: BackgroundTasks, x_serein_window_id: str = Header(default=''),
                    x_ombre_session_id: str = Header(default='')):
+        return await execute_chat(body, background_tasks, x_serein_window_id, x_ombre_session_id,
+                                  responses=request.url.path.endswith('/responses'))
+
+    async def execute_chat(body, background_tasks, x_serein_window_id, x_ombre_session_id, *, responses, small_home=False):
         observation = ChatObservation(settings.database)
-        responses = request.url.path.endswith('/responses')
         try:
             return await run_chat(body, background_tasks, x_serein_window_id, x_ombre_session_id, observation,
-                                  responses=responses)
+                                  responses=responses, small_home=small_home)
         except asyncio.CancelledError:
             observation.finish('interrupted', reason='client_disconnected')
             raise
@@ -171,7 +174,7 @@ def routes(settings, services, auth):
             observation.finish('failed', reason='request_failed')
             raise
 
-    async def run_chat(body, background_tasks, x_serein_window_id, x_ombre_session_id, observation, responses):
+    async def run_chat(body, background_tasks, x_serein_window_id, x_ombre_session_id, observation, responses, small_home):
         body = deepcopy(body)
         options = body.pop('serein', {})
         native = ResponseInput(body) if responses else None
@@ -302,6 +305,8 @@ def routes(settings, services, auth):
             if use_memory and query and resume_query is None:
                 from ..configured_models import memory_ready
                 if not memory_ready(settings):
+                    if small_home:
+                        raise HTTPException(409, {'code': 'memory_not_ready'})
                     raise HTTPException(409, 'Prepare the selected embedding model, reranker and routes in Settings')
                 from ..chat_state import recent_deliveries
                 from ..recall.policy import RecallPolicy
@@ -309,9 +314,17 @@ def routes(settings, services, auth):
                 recent = recent_deliveries(settings.database, mode=policy.cooldown_mode,
                                            rounds=policy.cooldown_rounds, hours=policy.cooldown_hours)
                 cooldown = list(dict.fromkeys([*recent, *delivered_ids]))
-                result = await asyncio.to_thread(services.recall, query, method='semantic', mode='surface',
-                    min_cosine=-1, limit=2, user_utterance=True,
-                    delivered_ids=cooldown, deadline_at=time.monotonic()+30)
+                try:
+                    result = await asyncio.to_thread(services.recall, query, method='semantic', mode='surface',
+                        min_cosine=-1, limit=2, user_utterance=True,
+                        delivered_ids=cooldown, deadline_at=time.monotonic()+30)
+                except Exception:
+                    if small_home:
+                        raise HTTPException(502, {'code': 'memory_recall_failed'}) from None
+                    raise
+                if small_home and (result.get('reranker_error') or result.get('reason') == 'hook_deadline_before_reranker' or
+                                   result.get('status') in {'error', 'failed', 'unavailable'}):
+                    raise HTTPException(502, {'code': 'memory_recall_failed'})
                 recalled = result.get('context','')
                 selected = result.get('selected_refs',[]) if recalled else []
                 summary = recall_summary(result)
@@ -410,6 +423,10 @@ def routes(settings, services, auth):
             if not responses:
                 completed(message)
             return JSONResponse(result,headers=headers_out,background=background_tasks)
+        if small_home:
+            # Message IDs identify the local archive turn, not the provider payload.
+            for message in body['messages']:
+                message.pop('id', None)
         url,headers,payload = request_for(model,body,window_id=window_id,**upstream_session)
         client = httpx.AsyncClient(timeout=120,follow_redirects=False)
         try:
@@ -424,6 +441,9 @@ def routes(settings, services, auth):
                 status, detail = safe_upstream_http_error(response)
                 await client.aclose()
                 raise HTTPException(status, detail)
+        except asyncio.CancelledError:
+            await client.aclose()
+            raise
         except (httpx.HTTPError,ValueError):
             await client.aclose()
             raise HTTPException(502,'Upstream streaming request failed') from None
@@ -433,6 +453,9 @@ def routes(settings, services, auth):
         async def chunks():
             stream_state={'message':{'role':'assistant','content':'','reasoning_content':''},'tool_calls_by_index':{}}
             converter=AnthropicStream(model['model']) if model.get('protocol')=='anthropic' else None
+            if small_home:
+                from ..small_home.stream import SafeText, sse
+                safe_text = SafeText(model.get('api_key'))
             finished=False;failed=False
             try:
                 async for line in response.aiter_lines():
@@ -446,11 +469,24 @@ def routes(settings, services, auth):
                         event=converter.convert(event)
                         if event is None:continue
                     if event.get('error'):failed=True
+                    if small_home:
+                        if failed:
+                            yield sse({'error': {'code': 'upstream_error'}})
+                            break
+                        choice = next((item for item in event.get('choices', []) if item.get('index', 0) == 0), {})
+                        text = choice.get('delta', {}).get('content')
+                        if isinstance(text, str) and (text := safe_text.push(text)):
+                            stream_state['message']['content'] += text
+                            yield sse({'choices': [{'delta': {'content': text}}]})
+                        continue
                     for choice in event.get('choices',[]):
                         if choice.get('index',0)==0:
                             context._merge_stream_message_delta(stream_state,choice.get('delta',{}))
                     yield ('data: '+json.dumps(event,ensure_ascii=False)+'\n\n').encode()
                 if finished and not failed:
+                    if small_home and (tail := safe_text.finish()):
+                        stream_state['message']['content'] += tail
+                        yield sse({'choices': [{'delta': {'content': tail}}]})
                     completed(context._build_stream_assistant_message(stream_state))
                     yield b'data: [DONE]\n\n'
                 elif not failed:
@@ -526,4 +562,12 @@ def routes(settings, services, auth):
                 'message': '无法连接 Writer 上游服务，请稍后重试。'}, status_code=502)
         except (ValueError,KeyError,IndexError,TypeError,ValidationError,Unresolvable,RecursionError):
             raise HTTPException(502,'Writer returned an invalid result') from None
+    if mount_small_home is not None and settings.small_home is not None:
+        from ..small_home.routes import small_home_routes
+        config = settings.small_home
+        for path in (settings.database, settings.index):
+            if path is not None and (config.database.resolve() == path.resolve() or
+                    config.database.exists() and path.exists() and config.database.samefile(path)):
+                raise ValueError('Small Home requires a separate SQLite file')
+        mount_small_home(small_home_routes(config, execute_chat, models))
     return router
